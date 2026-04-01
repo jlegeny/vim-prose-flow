@@ -94,6 +94,7 @@ local function update_highlights(bufnr)
     local full_text = table.concat(lines, "\n")
     local masked_text = full_text
     local is_masked = {}
+    for i = 1, #full_text do is_masked[i] = false end
     
     if full_text:sub(1, 3) == "---" then
         local yaml_end = full_text:find("\n---", 4, true)
@@ -126,7 +127,7 @@ local function update_highlights(bufnr)
         return 0, 0
     end
 
-    local row_to_display = {} -- row -> {length, hl}
+    local row_to_display = {}
     local sentence_list = {}
 
     local offset = 1
@@ -142,7 +143,6 @@ local function update_highlights(bufnr)
             local start_row, _ = pos_to_row_col(start_pos)
             local end_row, _ = pos_to_row_col(end_pos)
 
-            -- Track every sentence and the rows it occupies
             table.insert(sentence_list, { 
                 length = length, 
                 hl = hl_group, 
@@ -179,12 +179,11 @@ local function update_highlights(bufnr)
 
     -- Assign each sentence exactly one line for its count
     for _, sent in ipairs(sentence_list) do
-        local assigned = false
         for r = sent.rows.start, sent.rows.stop do
-            -- If row is free and not empty/masked, claim it
-            if not row_to_display[r] and lines[r+1] and #lines[r+1]:gsub("%s+", "") > 0 then
+            -- Line must be free, non-empty, and NOT masked (e.g. not in YAML)
+            local line_offset = line_starts[r + 1] + 1
+            if not row_to_display[r] and lines[r+1] and #lines[r+1]:gsub("%s+", "") > 0 and not is_masked[line_offset] then
                 row_to_display[r] = { length = sent.length, hl = sent.hl }
-                assigned = true
                 break
             end
         end
