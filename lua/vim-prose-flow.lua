@@ -1,6 +1,8 @@
 -- IMPORTANT: Single newlines (hard wrapping) DO NOT terminate a sentence.
 -- Sentences only end with . ! or ? possibly followed by whitespace/newlines.
 -- Do NOT use line-by-line processing that assumes sentences are self-contained.
+-- IGNORE: YAML preambles (--- ... ---) and HTML tags (<...>) must not be highlighted
+-- or included in length calculations.
 
 local M = {}
 
@@ -77,17 +79,40 @@ local function update_highlights(bufnr)
     local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
     if #lines == 0 then return end
 
-    -- Map character offsets back to (row, col)
     local line_starts = {}
     local current_offset = 0
     for i, line in ipairs(lines) do
         line_starts[i] = current_offset
-        current_offset = current_offset + #line + 1 -- +1 for the newline
+        current_offset = current_offset + #line + 1
     end
     line_starts[#lines + 1] = current_offset
 
     local full_text = table.concat(lines, "\n")
     
+    -- Create character mask
+    local is_masked = {}
+    for i = 1, #full_text do is_masked[i] = false end
+
+    -- Mask YAML preamble (Literal match for dashes)
+    if full_text:sub(1, 3) == "---" then
+        -- Use plain = true to treat "---" as a literal string
+        local yaml_end = full_text:find("\n---", 4, true)
+        if yaml_end then
+            -- Mask until the end of the line containing the closing dashes
+            local end_of_yaml_line = full_text:find("\n", yaml_end + 4, true) or #full_text
+            for i = 1, end_of_yaml_line do is_masked[i] = true end
+        end
+    end
+
+    -- Mask HTML tags
+    local tag_start = 1
+    while true do
+        local s, e = full_text:find("<[^>]+>", tag_start)
+        if not s then break end
+        for i = s, e do is_masked[i] = true end
+        tag_start = e + 1
+    end
+
     local function pos_to_row_col(pos)
         local offset = pos - 1
         for i = #line_starts, 1, -1 do
@@ -98,26 +123,53 @@ local function update_highlights(bufnr)
         return 0, 0
     end
 
+    -- Build detection string efficiently
+    local detection_parts = {}
+    for i = 1, #full_text do
+        if is_masked[i] then
+            detection_parts[i] = " "
+        else
+            detection_parts[i] = full_text:sub(i, i)
+        end
+    end
+    local detection_text = table.concat(detection_parts)
+
     local offset = 1
     while true do
-        -- Pattern matches sentences spanning newlines, including trailing whitespace
-        local start_pos, end_pos = full_text:find("([^.!?]+[.!?]?)%s*", offset)
+        local start_pos, end_pos = detection_text:find("([^.!?]+[.!?]?)%s*", offset)
         if not start_pos then break end
         
-        local sentence_text = full_text:sub(start_pos, end_pos)
-        -- Length excludes internal newlines/excess whitespace for coloring calculation
-        local length = #sentence_text:gsub("%s+", " ")
+        local sentence_content = detection_text:sub(start_pos, end_pos)
+        local length = #sentence_content:gsub("%s+", " ")
         
-        local hl_group = get_hl_group(length)
-        local start_row, start_col = pos_to_row_col(start_pos)
-        local end_row, end_col = pos_to_row_col(end_pos + 1)
-
-        pcall(vim.api.nvim_buf_set_extmark, bufnr, ns_id, start_row, start_col, {
-            end_row = end_row,
-            end_col = end_col,
-            hl_group = hl_group,
-            priority = 100,
-        })
+        if length > 3 then
+            local hl_group = get_hl_group(length)
+            
+            local chunk_start = nil
+            for i = start_pos, end_pos do
+                if not is_masked[i] then
+                    if not chunk_start then chunk_start = i end
+                else
+                    if chunk_start then
+                        local r1, c1 = pos_to_row_col(chunk_start)
+                        local r2, c2 = pos_to_row_col(i)
+                        pcall(vim.api.nvim_buf_set_extmark, bufnr, ns_id, r1, c1, {
+                            end_row = r2, end_col = c2,
+                            hl_group = hl_group, priority = 100,
+                        })
+                        chunk_start = nil
+                    end
+                end
+            end
+            if chunk_start then
+                local r1, c1 = pos_to_row_col(chunk_start)
+                local r2, c2 = pos_to_row_col(end_pos + 1)
+                pcall(vim.api.nvim_buf_set_extmark, bufnr, ns_id, r1, c1, {
+                    end_row = r2, end_col = c2,
+                    hl_group = hl_group, priority = 100,
+                })
+            end
+        end
         offset = end_pos + 1
     end
 end
@@ -127,7 +179,7 @@ function M.toggle()
     vim.b[bufnr].prose_flow_enabled = not vim.b[bufnr].prose_flow_enabled
     
     if vim.b[bufnr].prose_flow_enabled then
-        print("Prose Flow: Enabled (Multiline Gradient)")
+        print("Prose Flow: Enabled (Smart Gradient)")
         update_highlights(bufnr)
     else
         print("Prose Flow: Disabled")
