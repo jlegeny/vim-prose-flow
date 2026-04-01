@@ -17,6 +17,7 @@ M.config = {
     low_fg = "#616e88",     -- Muted Blue-Gray
     high_fg = "#eceff4",    -- Bright Snow
     debounce_ms = 150,
+    show_stats = true,      -- Display sentence length at EOL
 }
 
 local function hex_to_rgb(hex)
@@ -80,31 +81,34 @@ local function update_highlights(bufnr)
     if #lines == 0 then return end
 
     local line_starts = {}
+    local max_line_width = 0
     local current_offset = 0
     for i, line in ipairs(lines) do
         line_starts[i] = current_offset
         current_offset = current_offset + #line + 1
+        local width = vim.fn.strdisplaywidth(line)
+        if width > max_line_width then max_line_width = width end
     end
     line_starts[#lines + 1] = current_offset
 
     local full_text = table.concat(lines, "\n")
     
-    -- Create character mask
+    local masked_text = full_text
     local is_masked = {}
-    for i = 1, #full_text do is_masked[i] = false end
-
-    -- Mask YAML preamble (Literal match for dashes)
+    
     if full_text:sub(1, 3) == "---" then
-        -- Use plain = true to treat "---" as a literal string
         local yaml_end = full_text:find("\n---", 4, true)
         if yaml_end then
-            -- Mask until the end of the line containing the closing dashes
             local end_of_yaml_line = full_text:find("\n", yaml_end + 4, true) or #full_text
+            masked_text = string.rep(" ", end_of_yaml_line) .. full_text:sub(end_of_yaml_line + 1)
             for i = 1, end_of_yaml_line do is_masked[i] = true end
         end
     end
 
-    -- Mask HTML tags
+    local detection_text = masked_text:gsub("<[^>]+>", function(match)
+        return string.rep(" ", #match)
+    end)
+    
     local tag_start = 1
     while true do
         local s, e = full_text:find("<[^>]+>", tag_start)
@@ -123,17 +127,7 @@ local function update_highlights(bufnr)
         return 0, 0
     end
 
-    -- Build detection string efficiently
-    local detection_parts = {}
-    for i = 1, #full_text do
-        if is_masked[i] then
-            detection_parts[i] = " "
-        else
-            detection_parts[i] = full_text:sub(i, i)
-        end
-    end
-    local detection_text = table.concat(detection_parts)
-
+    local row_to_sentence = {}
     local offset = 1
     while true do
         local start_pos, end_pos = detection_text:find("([^.!?]+[.!?]?)%s*", offset)
@@ -144,6 +138,14 @@ local function update_highlights(bufnr)
         
         if length > 3 then
             local hl_group = get_hl_group(length)
+            local end_row, _ = pos_to_row_col(end_pos)
+            
+            local line_start_offset = line_starts[end_row + 1]
+            local weight = end_pos - math.max(start_pos - 1, line_start_offset)
+
+            if not row_to_sentence[end_row] or weight > row_to_sentence[end_row].weight then
+                row_to_sentence[end_row] = { length = length, hl = hl_group, weight = weight }
+            end
             
             local chunk_start = nil
             for i = start_pos, end_pos do
@@ -172,6 +174,23 @@ local function update_highlights(bufnr)
         end
         offset = end_pos + 1
     end
+
+    if M.config.show_stats then
+        local target_col = max_line_width + 4
+        local win_width = vim.api.nvim_win_get_width(0)
+        
+        if target_col + 5 < win_width then
+            for row, data in pairs(row_to_sentence) do
+                if lines[row+1] and #lines[row+1]:gsub("%s+", "") > 0 then
+                    pcall(vim.api.nvim_buf_set_extmark, bufnr, ns_id, row, 0, {
+                        virt_text = { { tostring(data.length), data.hl } },
+                        virt_text_pos = "overlay",
+                        virt_text_win_col = target_col,
+                    })
+                end
+            end
+        end
+    end
 end
 
 function M.toggle()
@@ -179,7 +198,7 @@ function M.toggle()
     vim.b[bufnr].prose_flow_enabled = not vim.b[bufnr].prose_flow_enabled
     
     if vim.b[bufnr].prose_flow_enabled then
-        print("Prose Flow: Enabled (Smart Gradient)")
+        print("Prose Flow: Enabled")
         update_highlights(bufnr)
     else
         print("Prose Flow: Disabled")
@@ -190,11 +209,11 @@ end
 function M.setup(user_config)
     M.config = vim.tbl_deep_extend("force", M.config, user_config or {})
 
-    vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI", "BufEnter" }, {
+    vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI", "BufWinEnter", "TabEnter", "WinResized" }, {
         group = vim.api.nvim_create_augroup("SentenceWeightGroup", { clear = true }),
         callback = function(args)
             local bufnr = args.buf
-            if vim.b[bufnr].prose_flow_enabled then
+            if vim.api.nvim_buf_is_valid(bufnr) and vim.b[bufnr].prose_flow_enabled then
                 timer:stop()
                 timer:start(M.config.debounce_ms, 0, vim.schedule_wrap(function()
                     update_highlights(bufnr)
@@ -202,6 +221,13 @@ function M.setup(user_config)
             end
         end,
     })
+
+    -- Scan for buffers that were already enabled and update them immediately
+    for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
+        if vim.api.nvim_buf_is_valid(bufnr) and vim.b[bufnr].prose_flow_enabled then
+            update_highlights(bufnr)
+        end
+    end
 end
 
 return M
