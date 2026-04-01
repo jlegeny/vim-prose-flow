@@ -92,7 +92,6 @@ local function update_highlights(bufnr)
     line_starts[#lines + 1] = current_offset
 
     local full_text = table.concat(lines, "\n")
-    
     local masked_text = full_text
     local is_masked = {}
     
@@ -127,7 +126,9 @@ local function update_highlights(bufnr)
         return 0, 0
     end
 
-    local row_to_sentence = {}
+    local row_to_display = {} -- row -> {length, hl}
+    local sentence_list = {}
+
     local offset = 1
     while true do
         local start_pos, end_pos = detection_text:find("([^.!?]+[.!?]?)%s*", offset)
@@ -138,14 +139,15 @@ local function update_highlights(bufnr)
         
         if length > 3 then
             local hl_group = get_hl_group(length)
+            local start_row, _ = pos_to_row_col(start_pos)
             local end_row, _ = pos_to_row_col(end_pos)
-            
-            local line_start_offset = line_starts[end_row + 1]
-            local weight = end_pos - math.max(start_pos - 1, line_start_offset)
 
-            if not row_to_sentence[end_row] or weight > row_to_sentence[end_row].weight then
-                row_to_sentence[end_row] = { length = length, hl = hl_group, weight = weight }
-            end
+            -- Track every sentence and the rows it occupies
+            table.insert(sentence_list, { 
+                length = length, 
+                hl = hl_group, 
+                rows = {start = start_row, stop = end_row} 
+            })
             
             local chunk_start = nil
             for i = start_pos, end_pos do
@@ -175,19 +177,30 @@ local function update_highlights(bufnr)
         offset = end_pos + 1
     end
 
+    -- Assign each sentence exactly one line for its count
+    for _, sent in ipairs(sentence_list) do
+        local assigned = false
+        for r = sent.rows.start, sent.rows.stop do
+            -- If row is free and not empty/masked, claim it
+            if not row_to_display[r] and lines[r+1] and #lines[r+1]:gsub("%s+", "") > 0 then
+                row_to_display[r] = { length = sent.length, hl = sent.hl }
+                assigned = true
+                break
+            end
+        end
+    end
+
     if M.config.show_stats then
         local target_col = max_line_width + 4
         local win_width = vim.api.nvim_win_get_width(0)
         
         if target_col + 5 < win_width then
-            for row, data in pairs(row_to_sentence) do
-                if lines[row+1] and #lines[row+1]:gsub("%s+", "") > 0 then
-                    pcall(vim.api.nvim_buf_set_extmark, bufnr, ns_id, row, 0, {
-                        virt_text = { { tostring(data.length), data.hl } },
-                        virt_text_pos = "overlay",
-                        virt_text_win_col = target_col,
-                    })
-                end
+            for row, data in pairs(row_to_display) do
+                pcall(vim.api.nvim_buf_set_extmark, bufnr, ns_id, row, 0, {
+                    virt_text = { { tostring(data.length), data.hl } },
+                    virt_text_pos = "overlay",
+                    virt_text_win_col = target_col,
+                })
             end
         end
     end
@@ -222,7 +235,6 @@ function M.setup(user_config)
         end,
     })
 
-    -- Scan for buffers that were already enabled and update them immediately
     for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
         if vim.api.nvim_buf_is_valid(bufnr) and vim.b[bufnr].prose_flow_enabled then
             update_highlights(bufnr)
