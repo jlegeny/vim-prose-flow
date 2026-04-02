@@ -3,6 +3,7 @@
 -- Do NOT use line-by-line processing that assumes sentences are self-contained.
 -- IGNORE: YAML preambles (--- ... ---) and HTML tags (<...>) must not be highlighted
 -- or included in length calculations.
+-- IGNORE: Markdown images (![...](...)) and URL parts of links ([text](url)) or standalone URLs.
 
 local M = {}
 
@@ -92,29 +93,56 @@ local function update_highlights(bufnr)
     line_starts[#lines + 1] = current_offset
 
     local full_text = table.concat(lines, "\n")
-    local masked_text = full_text
     local is_masked = {}
     for i = 1, #full_text do is_masked[i] = false end
     
+    -- Mask YAML preamble
     if full_text:sub(1, 3) == "---" then
         local yaml_end = full_text:find("\n---", 4, true)
         if yaml_end then
             local end_of_yaml_line = full_text:find("\n", yaml_end + 4, true) or #full_text
-            masked_text = string.rep(" ", end_of_yaml_line) .. full_text:sub(end_of_yaml_line + 1)
             for i = 1, end_of_yaml_line do is_masked[i] = true end
         end
     end
 
-    local detection_text = masked_text:gsub("<[^>]+>", function(match)
-        return string.rep(" ", #match)
-    end)
-    
+    -- Mask Markdown Images: ![alt](url)
+    local img_start = 1
+    while true do
+        local s, e = full_text:find("!%[.-%]%(.-%)", img_start)
+        if not s then break end
+        for i = s, e do is_masked[i] = true end
+        img_start = e + 1
+    end
+
+    -- Mask Markdown Links (brackets and URL part): [text](url)
+    local link_start = 1
+    while true do
+        local s, e = full_text:find("%[.-%]%(.-%)", link_start)
+        if not s then break end
+        is_masked[s] = true -- mask '['
+        local mid = full_text:find("%]%(", s)
+        if mid then
+            for i = mid, e do is_masked[i] = true end -- mask '](url)'
+        end
+        link_start = e + 1
+    end
+
+    -- Mask HTML tags
     local tag_start = 1
     while true do
         local s, e = full_text:find("<[^>]+>", tag_start)
         if not s then break end
         for i = s, e do is_masked[i] = true end
         tag_start = e + 1
+    end
+
+    -- Mask Standalone URLs
+    local url_start = 1
+    while true do
+        local s, e = full_text:find("https?://[%w-_%.%?%+%:=&%%#/]+", url_start)
+        if not s then break end
+        for i = s, e do is_masked[i] = true end
+        url_start = e + 1
     end
 
     local function pos_to_row_col(pos)
@@ -126,6 +154,12 @@ local function update_highlights(bufnr)
         end
         return 0, 0
     end
+
+    local detection_parts = {}
+    for i = 1, #full_text do
+        detection_parts[i] = is_masked[i] and " " or full_text:sub(i, i)
+    end
+    local detection_text = table.concat(detection_parts)
 
     local row_to_display = {}
     local sentence_list = {}
@@ -177,10 +211,8 @@ local function update_highlights(bufnr)
         offset = end_pos + 1
     end
 
-    -- Assign each sentence exactly one line for its count
     for _, sent in ipairs(sentence_list) do
         for r = sent.rows.start, sent.rows.stop do
-            -- Line must be free, non-empty, and NOT masked (e.g. not in YAML)
             local line_offset = line_starts[r + 1] + 1
             if not row_to_display[r] and lines[r+1] and #lines[r+1]:gsub("%s+", "") > 0 and not is_masked[line_offset] then
                 row_to_display[r] = { length = sent.length, hl = sent.hl }
