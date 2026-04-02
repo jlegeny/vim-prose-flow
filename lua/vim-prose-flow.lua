@@ -169,54 +169,65 @@ local function update_highlights(bufnr)
         local start_pos, end_pos = detection_text:find("([^.!?]+[.!?]?)%s*", offset)
         if not start_pos then break end
         
-        local sentence_content = detection_text:sub(start_pos, end_pos)
-        local length = #sentence_content:gsub("%s+", " ")
+        local raw_match = detection_text:sub(start_pos, end_pos)
+        local text_start_rel = raw_match:find("%S")
         
-        if length > 3 then
-            local hl_group = get_hl_group(length)
-            local start_row, _ = pos_to_row_col(start_pos)
-            local end_row, _ = pos_to_row_col(end_pos)
-
-            table.insert(sentence_list, { 
-                length = length, 
-                hl = hl_group, 
-                rows = {start = start_row, stop = end_row} 
-            })
+        if text_start_rel then
+            local actual_start = start_pos + text_start_rel - 1
+            local sentence_content = detection_text:sub(actual_start, end_pos)
+            local length = #sentence_content:gsub("%s+", " ")
             
-            local chunk_start = nil
-            for i = start_pos, end_pos do
-                if not is_masked[i] then
-                    if not chunk_start then chunk_start = i end
-                else
-                    if chunk_start then
-                        local r1, c1 = pos_to_row_col(chunk_start)
-                        local r2, c2 = pos_to_row_col(i)
-                        pcall(vim.api.nvim_buf_set_extmark, bufnr, ns_id, r1, c1, {
-                            end_row = r2, end_col = c2,
-                            hl_group = hl_group, priority = 100,
-                        })
-                        chunk_start = nil
+            if length > 3 then
+                local hl_group = get_hl_group(length)
+                local start_row, _ = pos_to_row_col(actual_start)
+                local end_row, _ = pos_to_row_col(end_pos)
+
+                table.insert(sentence_list, { 
+                    length = length, 
+                    hl = hl_group, 
+                    rows = {start = start_row, stop = end_row} 
+                })
+                
+                local chunk_start = nil
+                for i = actual_start, end_pos do
+                    if not is_masked[i] then
+                        if not chunk_start then chunk_start = i end
+                    else
+                        if chunk_start then
+                            local r1, c1 = pos_to_row_col(chunk_start)
+                            local r2, c2 = pos_to_row_col(i)
+                            pcall(vim.api.nvim_buf_set_extmark, bufnr, ns_id, r1, c1, {
+                                end_row = r2, end_col = c2,
+                                hl_group = hl_group, priority = 100,
+                            })
+                            chunk_start = nil
+                        end
                     end
                 end
-            end
-            if chunk_start then
-                local r1, c1 = pos_to_row_col(chunk_start)
-                local r2, c2 = pos_to_row_col(end_pos + 1)
-                pcall(vim.api.nvim_buf_set_extmark, bufnr, ns_id, r1, c1, {
-                    end_row = r2, end_col = c2,
-                    hl_group = hl_group, priority = 100,
-                })
+                if chunk_start then
+                    local r1, c1 = pos_to_row_col(chunk_start)
+                    local r2, c2 = pos_to_row_col(end_pos + 1)
+                    pcall(vim.api.nvim_buf_set_extmark, bufnr, ns_id, r1, c1, {
+                        end_row = r2, end_col = c2,
+                        hl_group = hl_group, priority = 100,
+                    })
+                end
             end
         end
         offset = end_pos + 1
     end
 
+    -- Assign each sentence exactly one line for its count
     for _, sent in ipairs(sentence_list) do
         for r = sent.rows.start, sent.rows.stop do
-            local line_offset = line_starts[r + 1] + 1
-            if not row_to_display[r] and lines[r+1] and #lines[r+1]:gsub("%s+", "") > 0 and not is_masked[line_offset] then
-                row_to_display[r] = { length = sent.length, hl = sent.hl }
-                break
+            if not row_to_display[r] then
+                -- Check if this line has ANY unmasked non-space characters (prose)
+                local l_start = line_starts[r + 1] + 1
+                local l_end = line_starts[r + 2] or #full_text
+                if detection_text:sub(l_start, l_end):match("%S") then
+                    row_to_display[r] = { length = sent.length, hl = sent.hl }
+                    break
+                end
             end
         end
     end
