@@ -4,6 +4,6 @@ vim.api.nvim_create_user_command("ProseFlowToggle", function()
     require("vim-prose-flow").toggle()
 end, { desc = "Toggle sentence length highlighting" })
 
-vim.api.nvim_create_user_command("ProseFlowStatsToggle", function()
+vim.api.nvim_create_user_command("ProseFlowToggleStats", function()
     require("vim-prose-flow").toggle_stats()
 end, { desc = "Toggle sentence length statistics display" })
