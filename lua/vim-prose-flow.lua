@@ -134,7 +134,8 @@ local function apply_visuals(bufnr, masked_text, is_masked, line_starts, max_wid
             
             if length > 3 then
                 local ratio = math.max(0, math.min((length - M.config.min_length) / (M.config.max_length - M.config.min_length), 1))
-                table.insert(sentences, { start_pos = actual_s, end_pos = e, length = length, hl = interpolate_color(ratio) })
+                local quantized = math.floor(ratio * 255 + 0.5) / 255
+                table.insert(sentences, { start_pos = actual_s, end_pos = e, length = length, hl = interpolate_color(quantized) })
             end
         end
         offset = e + 1
