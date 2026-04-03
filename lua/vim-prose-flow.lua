@@ -1,13 +1,13 @@
--- IMPORTANT: Single newlines (hard wrapping) DO NOT terminate a sentence.
--- Sentences only end with . ! or ? possibly followed by whitespace/newlines.
--- Do NOT use line-by-line processing that assumes sentences are self-contained.
--- IGNORE: YAML preambles (--- ... ---) and HTML tags (<...>) must not be highlighted
--- or included in length calculations.
--- IGNORE: Markdown images (![...](...)) and URL parts of links ([text](url)) or standalone URLs.
+--[[
+ProseFlow: A Neovim plugin for visualizing sentence length and rhythm.
+CORE PRINCIPLES:
+1. Sentences span multiple lines (hard-wrapped).
+2. Ignore non-prose: YAML, HTML tags, Markdown images, and URLs.
+3. Show exactly one length marker per sentence, aligned after the longest line.
+]]--
 
 local M = {}
-
-local ns_id = vim.api.nvim_create_namespace("SentenceWeight")
+local ns_id = vim.api.nvim_create_namespace("ProseFlow")
 local timer = vim.loop.new_timer()
 
 M.config = {
@@ -18,8 +18,12 @@ M.config = {
     low_fg = "#616e88",     -- Muted Blue-Gray
     high_fg = "#eceff4",    -- Bright Snow
     debounce_ms = 150,
-    show_stats = true,      -- Display sentence length at EOL
+    show_stats = true,
 }
+
+--------------------------------------------------------------------------------
+-- COLOR HELPERS
+--------------------------------------------------------------------------------
 
 local function hex_to_rgb(hex)
     hex = hex:gsub("#", "")
@@ -30,257 +34,211 @@ local function hex_to_rgb(hex)
     }
 end
 
-local function rgb_to_hex(rgb)
-    return string.format("#%02x%02x%02x", 
-        math.max(0, math.min(255, rgb.r)), 
-        math.max(0, math.min(255, rgb.g)), 
-        math.max(0, math.min(255, rgb.b)))
-end
+local function interpolate_color(ratio)
+    local low = hex_to_rgb(M.config.low_color)
+    local high = hex_to_rgb(M.config.high_color)
+    local l_fg = hex_to_rgb(M.config.low_fg)
+    local h_fg = hex_to_rgb(M.config.high_fg)
 
-local function interpolate(start_val, end_val, ratio)
-    return math.floor(start_val + (end_val - start_val) * ratio)
-end
+    local function mix(a, b) return math.floor(a + (b - a) * ratio) end
 
-local function get_hl_group(length)
-    local ratio = math.max(0, math.min((length - M.config.min_length) / (M.config.max_length - M.config.min_length), 1))
+    local bg = string.format("#%02x%02x%02x", mix(low.r, high.r), mix(low.g, high.g), mix(low.b, high.b))
+    local fg = string.format("#%02x%02x%02x", mix(l_fg.r, h_fg.r), mix(l_fg.g, h_fg.g), mix(l_fg.b, h_fg.b))
     
-    local low_rgb = hex_to_rgb(M.config.low_color)
-    local high_rgb = hex_to_rgb(M.config.high_color)
-    local low_fg_rgb = hex_to_rgb(M.config.low_fg)
-    local high_fg_rgb = hex_to_rgb(M.config.high_fg)
-
-    local bg = {
-        r = interpolate(low_rgb.r, high_rgb.r, ratio),
-        g = interpolate(low_rgb.g, high_rgb.g, ratio),
-        b = interpolate(low_rgb.b, high_rgb.b, ratio),
-    }
-    
-    local fg = {
-        r = interpolate(low_fg_rgb.r, high_fg_rgb.r, ratio),
-        g = interpolate(low_fg_rgb.g, high_fg_rgb.g, ratio),
-        b = interpolate(low_fg_rgb.b, high_fg_rgb.b, ratio),
-    }
-
-    local bg_hex = rgb_to_hex(bg)
-    local fg_hex = rgb_to_hex(fg)
-    local hl_name = "ProseFlow_" .. bg_hex:gsub("#", "") .. fg_hex:gsub("#", "")
-    
-    vim.api.nvim_set_hl(0, hl_name, { bg = bg_hex, fg = fg_hex })
+    local hl_name = "ProseFlow_" .. bg:gsub("#", "") .. fg:gsub("#", "")
+    vim.api.nvim_set_hl(0, hl_name, { bg = bg, fg = fg })
     return hl_name
 end
 
-local function update_highlights(bufnr)
-    if not vim.api.nvim_buf_is_valid(bufnr) then return end
-    
-    if not vim.b[bufnr].prose_flow_enabled then 
-        vim.api.nvim_buf_clear_namespace(bufnr, ns_id, 0, -1)
-        return 
-    end
+--------------------------------------------------------------------------------
+-- CONTENT MASKING (The "Ignore" Logic)
+--------------------------------------------------------------------------------
 
-    vim.api.nvim_buf_clear_namespace(bufnr, ns_id, 0, -1)
-    local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
-    if #lines == 0 then return end
-
-    local line_starts = {}
-    local max_line_width = 0
-    local current_offset = 0
-    for i, line in ipairs(lines) do
-        line_starts[i] = current_offset
-        current_offset = current_offset + #line + 1
-        local width = vim.fn.strdisplaywidth(line)
-        if width > max_line_width then max_line_width = width end
-    end
-    line_starts[#lines + 1] = current_offset
-
-    local full_text = table.concat(lines, "\n")
+local function create_mask(text)
     local is_masked = {}
-    for i = 1, #full_text do is_masked[i] = false end
-    
-    -- Mask YAML preamble
-    if full_text:sub(1, 3) == "---" then
-        local yaml_end = full_text:find("\n---", 4, true)
-        if yaml_end then
-            local end_of_yaml_line = full_text:find("\n", yaml_end + 4, true) or #full_text
-            for i = 1, end_of_yaml_line do is_masked[i] = true end
+    for i = 1, #text do is_masked[i] = false end
+
+    local function apply_mask(pat)
+        local start = 1
+        while true do
+            local s, e = text:find(pat, start)
+            if not s then break end
+            for i = s, e do is_masked[i] = true end
+            start = e + 1
         end
     end
 
-    -- Mask Markdown Images: ![alt](url)
-    local img_start = 1
-    while true do
-        local s, e = full_text:find("!%[.-%]%(.-%)", img_start)
-        if not s then break end
-        for i = s, e do is_masked[i] = true end
-        img_start = e + 1
+    -- 1. YAML Preamble
+    if text:sub(1, 3) == "---" then
+        local yaml_end = text:find("\n---", 4, true)
+        if yaml_end then
+            local end_line = text:find("\n", yaml_end + 4, true) or #text
+            for i = 1, end_line do is_masked[i] = true end
+        end
     end
 
-    -- Mask Markdown Links (brackets and URL part): [text](url)
+    -- 2. Markdown Images and Standalone URLs
+    apply_mask("!%[.-%]%(.-%)")
+    apply_mask("https?://[%w-_%.%?%+%:=&%%#/]+")
+    apply_mask("<[^>]+>")
+
+    -- 3. Markdown Links: Keep text, mask brackets and URL part
     local link_start = 1
     while true do
-        local s, e = full_text:find("%[.-%]%(.-%)", link_start)
+        local s, e = text:find("%[.-%]%(.-%)", link_start)
         if not s then break end
-        is_masked[s] = true -- mask '['
-        local mid = full_text:find("%]%(", s)
+        is_masked[s] = true -- '['
+        local mid = text:find("%]%(", s)
         if mid then
-            for i = mid, e do is_masked[i] = true end -- mask '](url)'
+            for i = mid, e do is_masked[i] = true end -- '](url)'
         end
         link_start = e + 1
     end
 
-    -- Mask HTML tags
-    local tag_start = 1
-    while true do
-        local s, e = full_text:find("<[^>]+>", tag_start)
-        if not s then break end
-        for i = s, e do is_masked[i] = true end
-        tag_start = e + 1
-    end
-
-    -- Mask Standalone URLs
-    local url_start = 1
-    while true do
-        local s, e = full_text:find("https?://[%w-_%.%?%+%:=&%%#/]+", url_start)
-        if not s then break end
-        for i = s, e do is_masked[i] = true end
-        url_start = e + 1
-    end
-
-    local function pos_to_row_col(pos)
-        local offset = pos - 1
-        for i = #line_starts, 1, -1 do
-            if offset >= line_starts[i] then
-                return i - 1, offset - line_starts[i]
-            end
-        end
-        return 0, 0
-    end
-
+    -- Build the detection string (masked = spaces)
     local detection_parts = {}
-    for i = 1, #full_text do
-        detection_parts[i] = is_masked[i] and " " or full_text:sub(i, i)
+    for i = 1, #text do
+        detection_parts[i] = is_masked[i] and " " or text:sub(i, i)
     end
-    local detection_text = table.concat(detection_parts)
 
-    local row_to_display = {}
-    local sentence_list = {}
+    return table.concat(detection_parts), is_masked
+end
 
+--------------------------------------------------------------------------------
+-- RENDERING
+--------------------------------------------------------------------------------
+
+local function get_pos_info(pos, line_starts)
+    local offset = pos - 1
+    for i = #line_starts, 1, -1 do
+        if offset >= line_starts[i] then
+            return i - 1, offset - line_starts[i]
+        end
+    end
+    return 0, 0
+end
+
+local function apply_visuals(bufnr, masked_text, is_masked, line_starts, max_width)
+    local sentences = {}
     local offset = 1
+
+    -- Stage 1: Identify Sentences in clean text
     while true do
-        local start_pos, end_pos = detection_text:find("([^.!?]+[.!?]?)%s*", offset)
-        if not start_pos then break end
+        local s, e = masked_text:find("([^.!?]+[.!?]?)%s*", offset)
+        if not s then break end
         
-        local raw_match = detection_text:sub(start_pos, end_pos)
-        local text_start_rel = raw_match:find("%S")
-        
-        if text_start_rel then
-            local actual_start = start_pos + text_start_rel - 1
-            local sentence_content = detection_text:sub(actual_start, end_pos)
-            local length = #sentence_content:gsub("%s+", " ")
+        local prose_match = masked_text:sub(s, e):find("%S")
+        if prose_match then
+            local actual_s = s + prose_match - 1
+            local length = #masked_text:sub(actual_s, e):gsub("%s+", " ")
             
             if length > 3 then
-                local hl_group = get_hl_group(length)
-                local start_row, _ = pos_to_row_col(actual_start)
-                local end_row, _ = pos_to_row_col(end_pos)
-
-                table.insert(sentence_list, { 
-                    length = length, 
-                    hl = hl_group, 
-                    rows = {start = start_row, stop = end_row} 
-                })
-                
-                local chunk_start = nil
-                for i = actual_start, end_pos do
-                    if not is_masked[i] then
-                        if not chunk_start then chunk_start = i end
-                    else
-                        if chunk_start then
-                            local r1, c1 = pos_to_row_col(chunk_start)
-                            local r2, c2 = pos_to_row_col(i)
-                            pcall(vim.api.nvim_buf_set_extmark, bufnr, ns_id, r1, c1, {
-                                end_row = r2, end_col = c2,
-                                hl_group = hl_group, priority = 100,
-                            })
-                            chunk_start = nil
-                        end
-                    end
-                end
-                if chunk_start then
-                    local r1, c1 = pos_to_row_col(chunk_start)
-                    local r2, c2 = pos_to_row_col(end_pos + 1)
-                    pcall(vim.api.nvim_buf_set_extmark, bufnr, ns_id, r1, c1, {
-                        end_row = r2, end_col = c2,
-                        hl_group = hl_group, priority = 100,
-                    })
-                end
+                local ratio = math.max(0, math.min((length - M.config.min_length) / (M.config.max_length - M.config.min_length), 1))
+                table.insert(sentences, { start_pos = actual_s, end_pos = e, length = length, hl = interpolate_color(ratio) })
             end
         end
-        offset = end_pos + 1
+        offset = e + 1
     end
 
-    -- Assign each sentence exactly one line for its count
-    for _, sent in ipairs(sentence_list) do
-        for r = sent.rows.start, sent.rows.stop do
-            if not row_to_display[r] then
-                -- Check if this line has ANY unmasked non-space characters (prose)
-                local l_start = line_starts[r + 1] + 1
-                local l_end = line_starts[r + 2] or #full_text
-                if detection_text:sub(l_start, l_end):match("%S") then
-                    row_to_display[r] = { length = sent.length, hl = sent.hl }
+    -- Stage 2: Draw Highlights (Fragmented to avoid masked tags/links)
+    for _, sent in ipairs(sentences) do
+        local chunk_start = nil
+        for i = sent.start_pos, sent.end_pos do
+            local highlightable = not is_masked[i]
+            if highlightable and not chunk_start then
+                chunk_start = i
+            elseif not highlightable and chunk_start then
+                local r1, c1 = get_pos_info(chunk_start, line_starts)
+                local r2, c2 = get_pos_info(i, line_starts)
+                vim.api.nvim_buf_set_extmark(bufnr, ns_id, r1, c1, { end_row = r2, end_col = c2, hl_group = sent.hl })
+                chunk_start = nil
+            end
+        end
+        if chunk_start then
+            local r1, c1 = get_pos_info(chunk_start, line_starts)
+            local r2, c2 = get_pos_info(sent.end_pos + 1, line_starts)
+            vim.api.nvim_buf_set_extmark(bufnr, ns_id, r1, c1, { end_row = r2, end_col = c2, hl_group = sent.hl })
+        end
+    end
+
+    -- Stage 3: Draw Stats
+    if M.config.show_stats then
+        local target_col = max_width + 4
+        local row_claimed = {}
+        for _, sent in ipairs(sentences) do
+            local start_row = get_pos_info(sent.start_pos, line_starts)
+            local end_row = get_pos_info(sent.end_pos, line_starts)
+            for r = start_row, end_row do
+                local line_prose = masked_text:sub(line_starts[r+1] + 1, line_starts[r+2] or #masked_text):match("%S")
+                if not row_claimed[r] and line_prose then
+                    vim.api.nvim_buf_set_extmark(bufnr, ns_id, r, 0, {
+                        virt_text = { { tostring(sent.length), sent.hl } },
+                        virt_text_pos = "overlay",
+                        virt_text_win_col = target_col,
+                    })
+                    row_claimed[r] = true
                     break
                 end
             end
         end
     end
+end
 
-    if M.config.show_stats then
-        local target_col = max_line_width + 4
-        local win_width = vim.api.nvim_win_get_width(0)
-        
-        if target_col + 5 < win_width then
-            for row, data in pairs(row_to_display) do
-                pcall(vim.api.nvim_buf_set_extmark, bufnr, ns_id, row, 0, {
-                    virt_text = { { tostring(data.length), data.hl } },
-                    virt_text_pos = "overlay",
-                    virt_text_win_col = target_col,
-                })
-            end
-        end
+--------------------------------------------------------------------------------
+-- MAIN LOOP & API
+--------------------------------------------------------------------------------
+
+local function update_highlights(bufnr)
+    if not vim.api.nvim_buf_is_valid(bufnr) or not vim.b[bufnr].prose_flow_enabled then
+        vim.api.nvim_buf_clear_namespace(bufnr, ns_id, 0, -1)
+        return 
     end
+
+    local lines = vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)
+    local line_starts, max_width, offset = {0}, 0, 0
+    for i, line in ipairs(lines) do
+        offset = offset + #line + 1
+        line_starts[i+1] = offset
+        max_width = math.max(max_width, vim.fn.strdisplaywidth(line))
+    end
+
+    local full_text = table.concat(lines, "\n")
+    local masked_text, is_masked = create_mask(full_text)
+
+    vim.api.nvim_buf_clear_namespace(bufnr, ns_id, 0, -1)
+    apply_visuals(bufnr, masked_text, is_masked, line_starts, max_width)
 end
 
 function M.toggle()
     local bufnr = vim.api.nvim_get_current_buf()
     vim.b[bufnr].prose_flow_enabled = not vim.b[bufnr].prose_flow_enabled
-    
-    if vim.b[bufnr].prose_flow_enabled then
-        print("Prose Flow: Enabled")
-        update_highlights(bufnr)
-    else
-        print("Prose Flow: Disabled")
-        vim.api.nvim_buf_clear_namespace(bufnr, ns_id, 0, -1)
-    end
+    update_highlights(bufnr)
+    print("Prose Flow: " .. (vim.b[bufnr].prose_flow_enabled and "On" or "Off"))
 end
 
-function M.setup(user_config)
-    M.config = vim.tbl_deep_extend("force", M.config, user_config or {})
-
-    vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI", "BufWinEnter", "TabEnter", "WinResized" }, {
-        group = vim.api.nvim_create_augroup("SentenceWeightGroup", { clear = true }),
-        callback = function(args)
-            local bufnr = args.buf
-            if vim.api.nvim_buf_is_valid(bufnr) and vim.b[bufnr].prose_flow_enabled then
-                timer:stop()
-                timer:start(M.config.debounce_ms, 0, vim.schedule_wrap(function()
-                    update_highlights(bufnr)
-                end))
-            end
-        end,
-    })
-
+function M.toggle_stats()
+    M.config.show_stats = not M.config.show_stats
     for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
         if vim.api.nvim_buf_is_valid(bufnr) and vim.b[bufnr].prose_flow_enabled then
             update_highlights(bufnr)
         end
+    end
+    print("Prose Flow Stats: " .. (M.config.show_stats and "On" or "Off"))
+end
+
+function M.setup(user_config)
+    M.config = vim.tbl_deep_extend("force", M.config, user_config or {})
+    vim.api.nvim_create_autocmd({ "TextChanged", "TextChangedI", "BufWinEnter", "WinResized" }, {
+        group = vim.api.nvim_create_augroup("ProseFlowGroup", { clear = true }),
+        callback = function(args)
+            if vim.b[args.buf].prose_flow_enabled then
+                timer:stop()
+                timer:start(M.config.debounce_ms, 0, vim.schedule_wrap(function() update_highlights(args.buf) end))
+            end
+        end,
+    })
+    for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
+        if vim.api.nvim_buf_is_valid(bufnr) and vim.b[bufnr].prose_flow_enabled then update_highlights(bufnr) end
     end
 end
 
